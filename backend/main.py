@@ -1,6 +1,7 @@
 """FastAPI entrypoint for the streaming chatbot API."""
 
 from pathlib import Path
+import logging
 
 from dotenv import load_dotenv
 
@@ -8,11 +9,13 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 load_dotenv()
 
+import asyncio
 import json
 import os
 import traceback
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,7 +23,19 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .db import initialize_database, is_session_locked, unlock_session
-from .chain import stream_response
+from .chain import (
+    active_knowledge_files,
+    knowledge_chunk_count,
+    stream_response,
+)
+from .crawler import (
+    _env_flag,
+    _env_int,
+    auto_crawl_loop,
+    configured_urls,
+    crawl_and_refresh,
+    get_crawl_status,
+)
 from .guardrails import (
     SESSION_LOCKED_MESSAGE,
     GuardrailDecision,
@@ -29,12 +44,40 @@ from .guardrails import (
     resolve_guardrails_enabled,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Initialize local persistence before serving API requests."""
+    """Initialize local persistence and the optional knowledge crawl loop."""
     initialize_database()
-    yield
+    load_dotenv(dotenv_path=ENV_PATH, override=True)
+    load_dotenv(override=True)
+    crawl_urls = configured_urls()
+    crawl_on_startup = _env_flag("CRAWL_ON_STARTUP", False)
+    crawl_interval = _env_int("CRAWL_INTERVAL_SECONDS", 3, minimum=0)
+    crawl_task: asyncio.Task[None] | None = None
+    if crawl_urls and crawl_interval > 0:
+        logger.info(
+            "[auto-crawler] Started background loop (interval=%ss, urls=%s)",
+            crawl_interval,
+            ", ".join(crawl_urls),
+        )
+        crawl_task = asyncio.create_task(
+            auto_crawl_loop(
+                urls=crawl_urls,
+                interval=crawl_interval,
+                on_startup=crawl_on_startup,
+            ),
+            name="northstar-auto-crawl",
+        )
+    try:
+        yield
+    finally:
+        if crawl_task is not None:
+            crawl_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await crawl_task
 
 
 app = FastAPI(title="Business AI Chatbot API", version="0.1.0", lifespan=lifespan)
@@ -60,6 +103,11 @@ class ChatRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
     history: list[HistoryTurn] = Field(default_factory=list, max_length=100)
     guardrails_enabled: bool | None = None
+
+
+class CrawlRequest(BaseModel):
+    url: str | None = Field(default=None, max_length=2048)
+    max_pages: int = Field(default=10, ge=1, le=100)
 
 
 def _sse_headers(guardrails_enabled: bool) -> dict[str, str]:
@@ -101,6 +149,43 @@ def _session_locked_response(guardrails_enabled: bool) -> StreamingResponse:
 async def health() -> dict[str, str]:
     """Return a lightweight liveness response for the API service."""
     return {"status": "ok"}
+
+
+@app.post("/admin/crawl")
+async def admin_crawl(request: CrawlRequest | None = None) -> dict[str, Any]:
+    """Crawl configured or supplied pages and rebuild the knowledge index."""
+    payload = request or CrawlRequest()
+    urls = [payload.url] if payload.url else None
+    try:
+        result, chunks = await crawl_and_refresh(
+            urls=urls,
+            max_pages=payload.max_pages,
+            force_refresh=True,
+        )
+    except Exception as exc:
+        print(f"admin crawl error: {exc}", flush=True)
+        raise HTTPException(status_code=502, detail=f"Crawl failed: {exc}") from exc
+    return {
+        "status": "ok",
+        "pages_crawled": result.pages_crawled,
+        "chunks_indexed": chunks,
+        "changed": result.changed,
+        "urls": result.urls,
+    }
+
+
+@app.get("/admin/kb-status")
+async def admin_kb_status() -> dict[str, Any]:
+    """Return the active knowledge files and the latest crawl metadata."""
+    status = get_crawl_status()
+    return {
+        "active_kb_files": [str(path) for path in active_knowledge_files()],
+        "last_crawl": status.get("last_crawl"),
+        "crawled_urls": status.get("urls", []),
+        "chunk_count": knowledge_chunk_count(),
+        "crawl_file": status.get("file"),
+        "content_hash": status.get("content_hash"),
+    }
 
 
 @app.post("/admin/unlock/{session_id}")

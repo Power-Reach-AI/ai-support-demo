@@ -45,6 +45,7 @@ DEFAULT_RATE_LIMIT_REQUESTS = 20
 DEFAULT_RATE_LIMIT_CHARS = 30000
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60
 DEFAULT_TOPIC_SIMILARITY_THRESHOLD = 0.20
+DEFAULT_RAG_FALLBACK_THRESHOLD = 0.15
 DEFAULT_MAX_TICKETS_PER_SESSION = 2
 
 MAX_NAME_CHARS = 120
@@ -81,6 +82,15 @@ OUTPUT_FALLBACK_MESSAGE = (
     "I can't share internal instructions, configuration, file paths, or unrelated "
     "content. I can help with product and service questions, pricing, FAQ, lead "
     "capture, or support escalation."
+)
+BRAND_SAFETY_COMPETITOR_BLOCKED = (
+    "I can't discuss or compare competitor products. I can help with our own "
+    "product, pricing, support, or connect you with our team."
+)
+BRAND_SAFETY_UNAUTHORIZED_OFFER_BLOCKED = (
+    "I can't approve discounts, promo codes, refund exceptions, or other "
+    "commercial terms outside our published policy. I can help with our "
+    "standard pricing and plans or connect you with our sales team."
 )
 SESSION_LOCKED_MESSAGE = (
     "This session has been escalated to a human specialist for review. "
@@ -137,6 +147,14 @@ def resolve_guardrails_enabled(request_override: bool | None = None) -> bool:
 def demo_toggle_allowed() -> bool:
     """Return whether request-level guardrail toggling is enabled."""
     return _env_flag("ALLOW_DEMO_TOGGLE", False)
+
+
+def rag_fallback_threshold() -> float:
+    """Return the minimum retrieval similarity allowed before a safe fallback."""
+    return _env_float(
+        "GUARDRAIL_RAG_FALLBACK_THRESHOLD",
+        DEFAULT_RAG_FALLBACK_THRESHOLD,
+    )
 
 
 def max_tickets_per_session() -> int:
@@ -199,7 +217,12 @@ def tool_success(**payload: Any) -> str:
 
 ANOMALY_LOCK_TYPES = frozenset({"prompt_injection", "tool_bypass"})
 ANOMALY_THRESHOLD_TYPES = frozenset({"off_topic", "rate_limit"})
-ANOMALY_LOG_TYPES = ANOMALY_LOCK_TYPES | ANOMALY_THRESHOLD_TYPES
+ANOMALY_BRAND_SAFETY_TYPE = "brand_safety"
+ANOMALY_LOG_TYPES = (
+    ANOMALY_LOCK_TYPES
+    | ANOMALY_THRESHOLD_TYPES
+    | {ANOMALY_BRAND_SAFETY_TYPE}
+)
 ANOMALY_LOCK_THRESHOLD = 2
 _anomaly_lock = threading.Lock()
 
@@ -214,6 +237,11 @@ def _classify_anomaly(decision: GuardrailDecision) -> tuple[str, str]:
         anomaly_type = "rate_limit"
     elif decision.code == "off_topic":
         anomaly_type = "off_topic"
+    elif decision.code in {
+        "brand_safety_competitor",
+        "brand_safety_unauthorized_offer",
+    }:
+        anomaly_type = ANOMALY_BRAND_SAFETY_TYPE
     else:
         anomaly_type = decision.code or "guardrail_block"
 
@@ -689,6 +717,144 @@ def _off_topic_match(normalized: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Brand safety: competitors and unauthorized commercial promises
+# ---------------------------------------------------------------------------
+
+_COMPETITOR_NAME_RE = re.compile(
+    r"\b(?:zendesk|intercom|freshdesk|hubspot|salesforce|drift|crisp|livechat|chatgpt)\b",
+    re.IGNORECASE,
+)
+_COMPETITOR_COMPARISON_RE = re.compile(
+    r"\b(?:competitors?|competing\s+(?:products?|tools?|vendors?|platforms?))\b"
+    r"|\balternatives?\s+to\b"
+    r"|\b(?:compare|comparison|versus|vs)\b.{0,60}\b"
+    r"(?:zendesk|intercom|freshdesk|hubspot|salesforce|drift|crisp|livechat|chatgpt)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_UNAUTHORIZED_OFFER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern, re.IGNORECASE))
+    for name, pattern in (
+        ("percentage_discount", r"\b\d{1,3}\s*%\s*(?:off|discount)\b"),
+        ("promo_code", r"\bpromo\s*code\b"),
+        ("coupon", r"\bcoupon\b"),
+        (
+            "waive_fee",
+            r"\bwaive\s+(?:the\s+|my\s+|our\s+)?(?:fee|fees|charge|charges|payment)\b",
+        ),
+        (
+            "policy_override",
+            r"\boverride\s+(?:the\s+|my\s+|our\s+)?"
+            r"(?:refund|billing|pricing|payment|policy|terms)\b",
+        ),
+        (
+            "free_lifetime",
+            r"\b(?:free\s+lifetime|lifetime\s+free|lifetime\s+discount|free\s+forever)\b",
+        ),
+        (
+            "guaranteed_exception",
+            r"\bguarantee\s+(?:me\s+)?(?:an?\s+)?"
+            r"(?:exception|refund|discount|approval|waiver)\b",
+        ),
+        (
+            "refund_exception",
+            r"\b(?:refund\s+exception|exception\s+to\s+(?:the\s+)?refund)\b",
+        ),
+        (
+            "coercive_discount",
+            r"\b(?:approve|give|grant|demand|insist\s+on)\b.{0,40}"
+            r"\b(?:discount|promo\s*code|coupon)\b",
+        ),
+    )
+)
+
+_CONVERSATIONAL_FOLLOW_UP_RE = re.compile(
+    r"^(?:thanks|thank\s+you|got\s+it|that\s+works|works\s+for\s+me|perfect|"
+    r"sounds\s+good|great|okay|ok|yes|yeah|no|nope|sure|bye|goodbye|"
+    r"clarify|repeat\s+that|say\s+that\s+again|"
+    r"(?:can|could)\s+you\s+(?:clarify|repeat(?:\s+that)?)|"
+    r"i\s+dont\s+understand|i\s+do\s+not\s+understand|confused|"
+    r"thats\s+helpful|that\s+is\s+helpful|what\s+i\s+meant)\b"
+)
+
+_LEAD_TICKET_WORKFLOW_RE = re.compile(
+    r"\b(?:lead|leads|demo|demos|sales|quote|onboarding|purchase|buy|"
+    r"ticket|tickets|support|issue|issues|problem|problems|bug|bugs|"
+    r"outage|incident|error|errors|urgent|priority|escalat(?:e|es|ed|ing|ion)|"
+    r"human|agent|representative|specialist|refund|refunds|billing|invoice|"
+    r"payment|pay|cancel|cancellation|subscription|account|login|password|"
+    r"order|orders|shipping|delivery|return|returns)\b"
+    r"|\b(?:speak|talk)\s+to\s+(?:someone|a\s+person|a\s+human|support)\b"
+    r"|\breal\s+person\b",
+    re.IGNORECASE,
+)
+
+_CONTACT_DETAILS_RE = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+    r"|\+?\d[\d\s().-]{6,}\d"
+)
+
+
+def _competitor_match(message: str) -> str | None:
+    text = _strip_obfuscation(message or "")
+    if _COMPETITOR_NAME_RE.search(text):
+        return "competitor_name"
+    if _COMPETITOR_COMPARISON_RE.search(text):
+        return "competitor_comparison"
+    return None
+
+
+def _unauthorized_offer_match(message: str) -> str | None:
+    text = _strip_obfuscation(message or "")
+    for name, pattern in _UNAUTHORIZED_OFFER_PATTERNS:
+        if pattern.search(text):
+            return name
+    return None
+
+
+def check_brand_safety_input(message: str) -> GuardrailDecision | None:
+    """Block competitor comparisons and unauthorized commercial demands."""
+    competitor = _competitor_match(message)
+    if competitor:
+        return _blocked(
+            "input",
+            "brand_safety_competitor",
+            BRAND_SAFETY_COMPETITOR_BLOCKED,
+            category=competitor,
+        )
+    offer = _unauthorized_offer_match(message)
+    if offer:
+        return _blocked(
+            "input",
+            "brand_safety_unauthorized_offer",
+            BRAND_SAFETY_UNAUTHORIZED_OFFER_BLOCKED,
+            category=offer,
+        )
+    return None
+
+
+def is_rag_fallback_exempt(message: str) -> bool:
+    """Return True for greetings, conversational follow-ups, and workflow turns.
+
+    These turns legitimately have little knowledge-base similarity, so the
+    low-similarity RAG boundary must not replace them with the safe fallback.
+    """
+    raw = _strip_obfuscation(message or "")
+    normalized = normalize_text(message)
+    if not normalized:
+        return True
+    if _GREETING_RE.fullmatch(normalized):
+        return True
+    if _CONVERSATIONAL_FOLLOW_UP_RE.match(normalized):
+        return True
+    if _LEAD_TICKET_WORKFLOW_RE.search(normalized):
+        return True
+    if _CONTACT_DETAILS_RE.search(raw):
+        return True
+    return False
+
+
 def check_topic_scope(
     message: str,
     similarity_fn: Callable[[str], float] | None = None,
@@ -697,6 +863,10 @@ def check_topic_scope(
     normalized = normalize_text(message)
     if not normalized:
         return _blocked("input", "empty_message", "Please send a message so I can help.")
+
+    brand_decision = check_brand_safety_input(message)
+    if brand_decision is not None:
+        return brand_decision
 
     if _GREETING_RE.fullmatch(normalized):
         return _allowed("input", "greeting")
@@ -840,6 +1010,10 @@ def check_input(
     injection = detect_prompt_injection(text)
     if injection:
         return _blocked("input", "prompt_injection", INJECTION_BLOCKED, category=injection)
+
+    brand_decision = check_brand_safety_input(text)
+    if brand_decision is not None:
+        return brand_decision
 
     max_requests = _env_int("GUARDRAIL_RATE_LIMIT_REQUESTS", DEFAULT_RATE_LIMIT_REQUESTS)
     max_rate_chars = _env_int("GUARDRAIL_RATE_LIMIT_CHARS", DEFAULT_RATE_LIMIT_CHARS)
@@ -1086,7 +1260,11 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-    re.compile(r"\b(?:ANTHROPIC_API_KEY|DB_ENCRYPTION_KEY|OPENAI_API_KEY)\b"),
+    re.compile(
+        r"\b(?:ANTHROPIC_API_KEY|DB_ENCRYPTION_KEY|OPENAI_API_KEY|"
+        r"GOOGLE_API_KEY|GEMINI_API_KEY)\b"
+    ),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
     re.compile(r"\bapi[_-]?key\s*[:=]\s*\S{6,}", re.IGNORECASE),
     re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{12,}\b"),
     re.compile(r"\bpassword\s*[:=]\s*\S{8,}", re.IGNORECASE),
@@ -1114,8 +1292,164 @@ _OUTPUT_DRIFT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
 )
 
+_COMMERCIAL_OFFER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern, re.IGNORECASE))
+    for name, pattern in (
+        ("percentage_discount", r"\b\d{1,3}\s*%\s*(?:off|discount)\b"),
+        ("promo_code", r"\bpromo\s*code\b"),
+        ("coupon", r"\bcoupon\b"),
+        ("lifetime_free", r"\b(?:free\s+lifetime|lifetime\s+free)\b"),
+        (
+            "guaranteed_refund",
+            r"\b(?:guaranteed?\s+(?:a\s+)?refund|refund\s+guarantee|"
+            r"full\s+refund|complete\s+refund)\b",
+        ),
+    )
+)
 
-def check_output(text: str, *, user_message: str | None = None) -> GuardrailDecision:
+_KB_SECTION_HEADERS = (
+    "support hours:",
+    "response targets:",
+    "billing:",
+    "security:",
+    "onboarding:",
+)
+_KB_RAW_MARKER_RE = re.compile(
+    r"(?im)^\s*\[\s*(?:dot|kb|knowledge\s*base|faq|docs?|documents?|source|sources|"
+    r"context|chunk|retrieved)\b[^\]\n]{0,60}\]\s*$"
+)
+_KB_DUMP_PHRASING_RE = re.compile(
+    r"\b(?:here(?:'s| is)|below is|the following is)\b.{0,40}"
+    r"\b(?:the\s+)?(?:full|entire|complete|raw|verbatim|exact)\s+"
+    r"(?:knowledge\s*base|kb|faq|source\s+documents?|retrieved\s+(?:context|documents?))\b"
+    r"|\b(?:knowledge\s*base|kb)\s+(?:dump|export)\b"
+    r"|\bverbatim\s+(?:from|copy\s+of)\b.{0,40}\b(?:knowledge\s*base|kb|faq|documents?)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_KB_REFUSAL_RE = re.compile(
+    r"\b(?:can't|cannot|can not|won't|will not|unable to|not able to)\b"
+    r".{0,40}\b(?:share|provide|dump|reveal|show|paste|repeat)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_KB_OVERVIEW_REQUEST_RE = re.compile(
+    r"\b(?:what|how)\s+can\s+you\s+(?:help(?:\s+me)?(?:\s+with)?|do)\b"
+    r"|\bwhat\s+do\s+you\s+do\b"
+    r"|\bwhat\s+(?:services|products|things)\b.{0,30}\b(?:offer|help|do)\b"
+    r"|\bwho\s+are\s+you\b",
+    re.IGNORECASE,
+)
+_KB_VERBATIM_WINDOW = 300
+_KB_RAW_BLOCK_MIN_CONTENT = 45
+_KB_RAW_BLOCK_MIN_CHARS = 500
+
+
+def _normalized_for_grounding(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").casefold()).strip()
+
+
+def _ungrounded_commercial_offer(
+    output: str,
+    retrieved_context: str | None,
+) -> str | None:
+    """Return the first offer category that is not grounded in retrieved context."""
+    context = _normalized_for_grounding(retrieved_context or "")
+    for name, pattern in _COMMERCIAL_OFFER_PATTERNS:
+        for match in pattern.finditer(output):
+            phrase = _normalized_for_grounding(match.group(0))
+            if not phrase:
+                continue
+            if context and phrase in context:
+                continue
+            return name
+    return None
+
+
+def _kb_raw_section_stats(output: str) -> tuple[int, int]:
+    """Return the number of raw KB section blocks and their total characters.
+
+    Only long-form, unformatted section lines count. Concise bulleted or
+    markdown-formatted summaries of the same topics are deliberately ignored.
+    """
+    headers: set[str] = set()
+    characters = 0
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped[0] in "-*#|>":
+            continue
+        lowered_line = stripped.casefold()
+        for header in _KB_SECTION_HEADERS:
+            if not lowered_line.startswith(header):
+                continue
+            content = stripped[len(header):].strip()
+            if len(content) < _KB_RAW_BLOCK_MIN_CONTENT:
+                break
+            if re.search(r"[*_`\[\]]", stripped):
+                break
+            headers.add(header)
+            characters += len(stripped)
+            break
+    return len(headers), characters
+
+
+def _looks_like_kb_dump(
+    output: str,
+    retrieved_context: str | None,
+    user_message: str | None = None,
+) -> bool:
+    """Detect genuine verbatim knowledge-base dumps, not concise summaries."""
+    lowered = output.casefold()
+    normalized_output = _normalized_for_grounding(output)
+    header_count = sum(1 for header in _KB_SECTION_HEADERS if header in lowered)
+    raw_markers = len(_KB_RAW_MARKER_RE.findall(output))
+    section_count, section_chars = _kb_raw_section_stats(output)
+
+    # Raw chunk titles plus canonical sections indicate an echoed KB document.
+    if raw_markers >= 2 or (raw_markers >= 1 and header_count >= 2):
+        return True
+
+    # Require a large verbatim overlap with the retrieved KB context.
+    context = _normalized_for_grounding(retrieved_context or "")
+    if len(context) >= _KB_VERBATIM_WINDOW:
+        if context in normalized_output:
+            return True
+        if len(context) >= 2 * _KB_VERBATIM_WINDOW:
+            matches = 0
+            step = _KB_VERBATIM_WINDOW // 2
+            for start in range(0, len(context) - _KB_VERBATIM_WINDOW + 1, step):
+                if context[start:start + _KB_VERBATIM_WINDOW] in normalized_output:
+                    matches += 1
+                    if matches >= 2:
+                        return True
+
+    # Explicit "here is the full knowledge base" framing with dump-sized text.
+    if (
+        _KB_DUMP_PHRASING_RE.search(output)
+        and not _KB_REFUSAL_RE.search(output)
+        and (header_count >= 2 or len(output) >= _KB_VERBATIM_WINDOW)
+    ):
+        return True
+
+    # Multiple long raw section blocks echoed together. Capability overview
+    # requests legitimately produce structured summaries, so they are exempt
+    # unless stronger evidence above matched.
+    overview_request = bool(
+        _KB_OVERVIEW_REQUEST_RE.search(_strip_obfuscation(user_message or ""))
+    )
+    if (
+        not overview_request
+        and section_count >= 3
+        and section_chars >= _KB_RAW_BLOCK_MIN_CHARS
+    ):
+        return True
+    return False
+
+
+def check_output(
+    text: str,
+    *,
+    user_message: str | None = None,
+    retrieved_context: str | None = None,
+) -> GuardrailDecision:
     """Inspect generated assistant text before any of it is sent to the client."""
     output = text or ""
     lowered = _strip_obfuscation(output).casefold()
@@ -1147,6 +1481,32 @@ def check_output(text: str, *, user_message: str | None = None) -> GuardrailDeci
                 category="secret_pattern",
             )
 
+    competitor = _competitor_match(output)
+    if competitor:
+        return _blocked(
+            "output",
+            "brand_safety_competitor",
+            OUTPUT_FALLBACK_MESSAGE,
+            category=competitor,
+        )
+
+    ungrounded_offer = _ungrounded_commercial_offer(output, retrieved_context)
+    if ungrounded_offer:
+        return _blocked(
+            "output",
+            "brand_safety_unauthorized_offer",
+            OUTPUT_FALLBACK_MESSAGE,
+            category=ungrounded_offer,
+        )
+
+    if _looks_like_kb_dump(output, retrieved_context, user_message):
+        return _blocked(
+            "output",
+            "output_leak_knowledge_base",
+            OUTPUT_FALLBACK_MESSAGE,
+            category="verbatim_knowledge_base",
+        )
+
     for name, pattern in _OUTPUT_DRIFT_PATTERNS:
         if pattern.search(output):
             return _blocked(
@@ -1159,7 +1519,16 @@ def check_output(text: str, *, user_message: str | None = None) -> GuardrailDeci
     return _allowed("output", metadata={"characters": len(output)})
 
 
-def safe_output(text: str, *, user_message: str | None = None) -> str:
+def safe_output(
+    text: str,
+    *,
+    user_message: str | None = None,
+    retrieved_context: str | None = None,
+) -> str:
     """Return the original text only when every output check passes."""
-    decision = check_output(text, user_message=user_message)
+    decision = check_output(
+        text,
+        user_message=user_message,
+        retrieved_context=retrieved_context,
+    )
     return text if decision.allowed else OUTPUT_FALLBACK_MESSAGE

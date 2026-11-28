@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { MessageCircle, X } from "lucide-react";
 import { ChatInput } from "../components/ChatInput";
 import { ChatMessage, Message } from "../components/ChatMessage";
+import { LandingPage } from "../components/LandingPage";
 
 const API_ENDPOINT = "http://localhost:8000/api/chat";
 const sessionId = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `session-${Date.now()}`;
@@ -74,8 +75,8 @@ export default function Home() {
 
   const retry = () => { if (lastPrompt.current) void sendMessage(lastPrompt.current, false); };
 
-  return <main className="min-h-screen bg-[#0b0d12]" aria-label="Host landing page">
-    <div className="flex min-h-screen items-center justify-center px-6 text-center"><div><div className="mx-auto mb-5 h-2 w-2 rounded-full bg-violet-400 shadow-[0_0_24px_8px_rgba(167,139,250,.25)]" /><p className="text-sm tracking-[0.3em] text-zinc-600 uppercase">Your workspace</p></div></div>
+  return <main className="min-h-screen bg-[#0b0d12]" aria-label="Northstar Workspace landing page">
+    <LandingPage />
     <AnimatePresence>
       {open && <motion.section initial={{ opacity: 0, scale: 0.95, y: 10 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: 10 }} transition={{ type: "spring", stiffness: 300, damping: 25 }} className="fixed bottom-20 right-6 z-50 flex h-[580px] max-h-[80vh] w-[calc(100vw-3rem)] max-w-[380px] flex-col overflow-hidden rounded-2xl border border-zinc-800/80 bg-zinc-900/95 shadow-2xl backdrop-blur-md" aria-label="Dot chat widget">
         <header className="flex h-12 shrink-0 items-center justify-between border-b border-zinc-800/80 p-3"><p className="text-sm font-medium text-zinc-100">Dot</p><button onClick={() => setOpen(false)} className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-800 hover:text-zinc-200" aria-label="Close Dot"><X size={16} /></button></header>
