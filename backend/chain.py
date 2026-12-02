@@ -71,6 +71,7 @@ RAG_FALLBACK_MESSAGE = (
 )
 
 load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic").strip().lower()
 api_key = os.getenv("ANTHROPIC_API_KEY", "").strip().strip("\"'").strip()
 model_name = os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5").strip() or "claude-haiku-5-5"
 
@@ -364,13 +365,25 @@ def create_support_ticket(
     )
 
 
-primary_model = ChatAnthropic(
-    model=model_name,
-    streaming=True,
-    api_key=api_key or None,
-    timeout=60,
-    max_retries=3,
-)
+if LLM_PROVIDER == "ollama":
+    from langchain_ollama import ChatOllama
+
+    primary_model = ChatOllama(
+        model=os.getenv("OLLAMA_MODEL", "ministral-3:3b"),
+        base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+        temperature=0.1,
+        num_ctx=int(os.getenv("OLLAMA_NUM_CTX", "4096")),
+    )
+elif LLM_PROVIDER == "anthropic":
+    primary_model = ChatAnthropic(
+        model=model_name,
+        streaming=True,
+        api_key=api_key or None,
+        timeout=60,
+        max_retries=3,
+    )
+else:
+    raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 chat_model = primary_model.bind_tools([capture_lead, create_support_ticket])
 
 agent = create_agent(
@@ -524,7 +537,23 @@ async def _iter_agent_text(
     """Yield raw text chunks from the LangGraph agent."""
     if context is None:
         context = retrieve_context(message)
-    user_prompt = f"Context:\n{context}\n\nQuestion: {message}"
+    normalized_message = message.strip().lower()
+    simple_greetings = {
+        "hi",
+        "hello",
+        "hey",
+        "thanks",
+        "thank you",
+        "bye",
+        "good morning",
+        "good afternoon",
+        "good evening",
+    }
+    user_prompt = (
+        message
+        if normalized_message in simple_greetings
+        else f"Context:\n{context}\n\nQuestion: {message}"
+    )
     async for event in agent.astream_events(
         {"messages": [{"role": "user", "content": user_prompt}]},
         config={
@@ -535,7 +564,7 @@ async def _iter_agent_text(
         },
         version="v2",
     ):
-        if event["event"] != "on_chat_model_stream":
+        if event["event"] not in {"on_chat_model_stream", "on_llm_stream"}:
             continue
         content = getattr(event["data"].get("chunk"), "content", "")
         if isinstance(content, str) and content:

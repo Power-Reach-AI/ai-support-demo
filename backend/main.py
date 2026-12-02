@@ -222,8 +222,9 @@ async def chat(request: ChatRequest) -> StreamingResponse:
             }, sort_keys=True), flush=True)
             return _blocked_response(decision, guardrails_enabled)
 
+    llm_provider = os.getenv("LLM_PROVIDER", "anthropic").strip().lower()
     api_key = os.getenv("ANTHROPIC_API_KEY", "").strip().strip("\"'").strip()
-    if not api_key:
+    if llm_provider == "anthropic" and not api_key:
         raise HTTPException(status_code=503, detail="ANTHROPIC_API_KEY is not configured")
 
     async def events() -> AsyncIterator[str]:
